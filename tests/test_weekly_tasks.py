@@ -96,6 +96,22 @@ def test_completion_stats_and_breakdowns():
     assert completion_stats([])["rate"] == 0.0
 
 
+def test_completion_by_groups_on_any_field():
+    from reporting.weekly_tracker import completion_by
+    tasks = [
+        {"department": "Operations", "subteam": "Scheduling", "kpi_area": "Scheduled Rate", "status": "Complete"},
+        {"department": "Operations", "subteam": "Scheduling", "kpi_area": "Scheduled Rate", "status": "On Track"},
+        {"department": "Operations", "subteam": "Approval", "kpi_area": "Approved Rate", "status": "Complete"},
+        {"department": "Operations", "subteam": "", "kpi_area": "Other", "status": "Yet to Start"},
+    ]
+    by_sub = {row["name"]: row for row in completion_by(tasks, "subteam", blank="No sub-team")}
+    assert by_sub["Scheduling"]["rate"] == 50.0 and by_sub["Scheduling"]["total"] == 2
+    assert by_sub["Approval"]["rate"] == 100.0
+    assert "No sub-team" in by_sub  # a blank sub-team falls under the given label
+    by_kpi = {row["name"]: row for row in completion_by(tasks, "kpi_area")}
+    assert by_kpi["Scheduled Rate"]["complete"] == 1
+
+
 def test_routing_covers_only_mapped_kpis():
     assert "TAT" not in KPI_ROUTING and "Assessment Experience" not in KPI_ROUTING
     assert KPI_ROUTING["Comms Response"] == ("HR and Admin", "HR")
