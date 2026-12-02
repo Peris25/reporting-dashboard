@@ -26,7 +26,7 @@ from reporting.intake import extract_issues, DEFAULT_CATEGORIES
 from reporting.graph_excel import GraphConfig
 from reporting.weekly_sync import sync_weekly_tasks, DEFAULT_WORKSHEET
 from reporting.weekly_tracker import (
-    STATUSES as WEEKLY_STATUSES, completion_by_department, completion_by_week, completion_stats,
+    STATUSES as WEEKLY_STATUSES, completion_by, completion_by_week, completion_stats,
 )
 from reporting.access import (
     CurrentUser, can_delete, can_manage, clean_subteam, hash_password, verify_password, visible_tickets,
@@ -285,6 +285,27 @@ def get_user_store():
 def get_weekly_task_store():
     configured_url = setting("DATABASE_URL")
     return create_weekly_task_store(configured_url or None)
+
+
+def render_weekly_task(task, store):
+    """One weekly-task card with an editable status (reads current_user/view_all_user)."""
+    with st.container(border=True):
+        heading = f"**{task['kpi_area']}**  ·  {task['department'] or 'Unrouted'}"
+        if task["subteam"]:
+            heading += f" / {task['subteam']}"
+        st.markdown(heading)
+        st.write(task["task"])
+        if task["comments"]:
+            st.caption(f"Notes from the tracker: {task['comments']}")
+        can_edit_task = view_all_user or normalize_department(task["department"]) == current_user.department
+        status_value = task["status"] if task["status"] in WEEKLY_STATUSES else WEEKLY_STATUSES[0]
+        new_status = st.selectbox(
+            "Status", WEEKLY_STATUSES, index=WEEKLY_STATUSES.index(status_value),
+            key=f"weekly_status_{task['task_id']}", disabled=not can_edit_task,
+        )
+        if can_edit_task and new_status != task["status"]:
+            store.set_status(task["task_id"], new_status)
+            st.rerun()
 
 
 def current_user_from(account):
@@ -747,77 +768,98 @@ if tab_weekly.open:
             if not all_weekly:
                 st.caption("No weekly tasks yet. An admin can sync them from the tracker.")
             else:
-                # The store returns every week, newest first; let the user browse any of them.
+                visible_all = [
+                    task for task in all_weekly
+                    if view_all_user or normalize_department(task["department"]) == current_user.department
+                ]
+                # Week labels, newest first, for the picker.
                 week_labels = {}
                 for task in all_weekly:
                     week_labels.setdefault(task["week_start"], task["week_label"] or task["week_start"])
-                week_options = list(week_labels)
-                picked_week = st.selectbox(
-                    "Week", week_options, format_func=lambda w: week_labels[w], key="weekly_week_pick",
-                )
-                week_tasks = [task for task in all_weekly if task["week_start"] == picked_week]
-                visible_tasks = [
-                    task for task in week_tasks
-                    if view_all_user or normalize_department(task["department"]) == current_user.department
+                ALL_WEEKS = "All weeks"
+
+                # Scope controls: analysis is overall by default, narrowed by week
+                # and (for admins) by department, which breaks down to sub-teams.
+                scope_col, dept_col = st.columns(2)
+                with scope_col:
+                    picked_week = st.selectbox(
+                        "Week", [ALL_WEEKS] + list(week_labels),
+                        format_func=lambda w: "All weeks" if w == ALL_WEEKS else week_labels[w],
+                        key="weekly_week_pick",
+                    )
+                with dept_col:
+                    if view_all_user:
+                        focus_department = st.selectbox(
+                            "Department", [ALL_DEPARTMENTS_OPTION] + DEPARTMENTS, key="weekly_dept_pick",
+                        )
+                    else:
+                        focus_department = current_user.department
+                        st.selectbox("Department", [focus_department], disabled=True, key="weekly_dept_pick")
+
+                focused = focus_department != ALL_DEPARTMENTS_OPTION
+
+                def _in_focus(task):
+                    return not focused or normalize_department(task["department"]) == normalize_department(focus_department)
+
+                scoped_week = visible_all if picked_week == ALL_WEEKS else [
+                    task for task in visible_all if task["week_start"] == picked_week
                 ]
-                label = week_tasks[0]["week_label"] or picked_week
-                due = week_tasks[0]["due_at"] or ""
-                done = sum(1 for task in visible_tasks if task["status"] == WEEKLY_STATUSES[-1])
-                st.caption(f"{label}  ·  due {due}  ·  {done}/{len(visible_tasks)} complete in your view")
-                if not visible_tasks:
-                    st.caption("No weekly tasks routed to your department this week.")
+                scope_tasks = [task for task in scoped_week if _in_focus(task)]
+                scope_label = "All weeks" if picked_week == ALL_WEEKS else week_labels[picked_week]
+                dept_label = "all departments" if not focused else focus_department
+                stats = completion_stats(scope_tasks)
+                st.caption(
+                    f"{scope_label}  ·  {dept_label}  ·  "
+                    f"{stats['complete']}/{stats['total']} complete in your view"
+                )
+
+                if not scope_tasks:
+                    st.caption("No weekly tasks for this selection.")
                 else:
                     # Weekly tasks get their own analysis, kept apart from ticket SLA metrics.
-                    stats = completion_stats(visible_tasks)
                     render_kpi_cards([
-                        ("Completion rate", f"{stats['rate']:.0f}%", "Complete ÷ tasks this week", "#10B981"),
+                        ("Completion rate", f"{stats['rate']:.0f}%", "Complete ÷ tasks in view", "#10B981"),
                         ("Complete", stats["complete"], f"of {stats['total']} tasks", "#3B82F6"),
                         ("Off track", stats["off_track"], "Flagged at risk", "#ff353e"),
                         ("Not started", stats["not_started"], "Yet to begin", "#F59E0B"),
                     ])
-                    visible_all_weekly = [
-                        task for task in all_weekly
-                        if view_all_user or normalize_department(task["department"]) == current_user.department
-                    ]
+                    # Break down by department overall, else by sub-team (or KPI area
+                    # for a department that has no sub-teams).
+                    if not focused:
+                        dim_field, dim_title, dim_label, blank = "department", "Completion by department", "Department", "Unrouted"
+                    elif subteams_for(focus_department):
+                        dim_field, dim_title, dim_label, blank = "subteam", f"Completion by sub-team · {focus_department}", "Sub-team", "No sub-team"
+                    else:
+                        dim_field, dim_title, dim_label, blank = "kpi_area", f"Completion by KPI area · {focus_department}", "KPI area", "—"
                     analysis_cols = st.columns(2)
                     with analysis_cols[0]:
-                        if view_all_user:
-                            st.markdown("###### Completion by department")
-                            dep_data = [
-                                {"Department": row["department"], "Completion %": round(row["rate"], 1),
-                                 "Complete": row["complete"], "Total": row["total"]}
-                                for row in completion_by_department(week_tasks)
-                            ]
-                            st.altair_chart(
-                                alt.Chart(alt.Data(values=dep_data)).mark_bar(cornerRadiusEnd=4).encode(
-                                    x=alt.X("Completion %:Q", scale=alt.Scale(domain=[0, 100])),
-                                    y=alt.Y("Department:N", sort="-x", title=None),
-                                    color=alt.value("#3B82F6"),
-                                    tooltip=["Department:N", "Completion %:Q", "Complete:Q", "Total:Q"],
-                                ).properties(height=max(140, 34 * len(dep_data))).configure_view(strokeWidth=0),
-                                width="stretch",
-                            )
-                        else:
-                            st.markdown("###### Status mix")
-                            mix = [
-                                {"Status": status, "Tasks": sum(
-                                    1 for task in visible_tasks
-                                    if (task["status"] if task["status"] in WEEKLY_STATUSES else WEEKLY_STATUSES[0]) == status)}
-                                for status in WEEKLY_STATUSES
-                            ]
-                            st.altair_chart(
-                                alt.Chart(alt.Data(values=mix)).mark_arc(innerRadius=55).encode(
-                                    theta="Tasks:Q",
-                                    color=alt.Color("Status:N", scale=alt.Scale(
-                                        domain=WEEKLY_STATUSES, range=["#F59E0B", "#3B82F6", "#ff353e", "#10B981"]),
-                                        legend=alt.Legend(title=None, orient="bottom")),
-                                    tooltip=["Status:N", "Tasks:Q"],
-                                ).properties(height=240).configure_view(strokeWidth=0),
-                                width="stretch",
-                            )
+                        st.markdown(f"###### {dim_title}")
+                        st.caption("Share of this view's tasks marked Complete, per team.")
+                        dim_data = [
+                            {dim_label: row["name"], "Completion %": round(row["rate"], 1),
+                             "Complete": row["complete"], "Total": row["total"],
+                             "Label": f"{row['rate']:.0f}%  ·  {row['complete']}/{row['total']}"}
+                            for row in completion_by(scope_tasks, dim_field, blank=blank)
+                        ]
+                        dim_base = alt.Chart(alt.Data(values=dim_data)).encode(
+                            y=alt.Y(f"{dim_label}:N", sort="-x", title=None),
+                        )
+                        dim_bar = dim_base.mark_bar(cornerRadiusEnd=4, color="#3B82F6").encode(
+                            x=alt.X("Completion %:Q", scale=alt.Scale(domain=[0, 100]),
+                                    axis=alt.Axis(title="% complete", values=[0, 25, 50, 75, 100])),
+                            tooltip=[f"{dim_label}:N", "Complete:Q", "Total:Q", "Completion %:Q"],
+                        )
+                        dim_text = dim_base.mark_text(
+                            align="left", baseline="middle", dx=5, fontSize=12, color="#334155", clip=False,
+                        ).encode(x="Completion %:Q", text="Label:N")
+                        st.altair_chart(
+                            (dim_bar + dim_text).properties(height=max(150, 44 * len(dim_data)))
+                            .configure_view(strokeWidth=0),
+                            width="stretch",
+                        )
                     with analysis_cols[1]:
                         st.markdown("###### Completion rate over weeks")
-                        trend = completion_by_week(visible_all_weekly)
+                        trend = completion_by_week([task for task in visible_all if _in_focus(task)])
                         if len(trend) < 2:
                             st.caption("Backfill more weeks to see a trend.")
                         else:
@@ -837,24 +879,20 @@ if tab_weekly.open:
                                 width="stretch",
                             )
                     st.divider()
-                for task in visible_tasks:
-                    with st.container(border=True):
-                        heading = f"**{task['kpi_area']}**  ·  {task['department'] or 'Unrouted'}"
-                        if task["subteam"]:
-                            heading += f" / {task['subteam']}"
-                        st.markdown(heading)
-                        st.write(task["task"])
-                        if task["comments"]:
-                            st.caption(f"Notes from the tracker: {task['comments']}")
-                        can_edit_task = view_all_user or normalize_department(task["department"]) == current_user.department
-                        status_value = task["status"] if task["status"] in WEEKLY_STATUSES else WEEKLY_STATUSES[0]
-                        new_status = st.selectbox(
-                            "Status", WEEKLY_STATUSES, index=WEEKLY_STATUSES.index(status_value),
-                            key=f"weekly_status_{task['task_id']}", disabled=not can_edit_task,
-                        )
-                        if can_edit_task and new_status != task["status"]:
-                            weekly_store.set_status(task["task_id"], new_status)
-                            st.rerun()
+
+                    # Task list. When viewing all weeks, group the cards by week.
+                    st.markdown("##### Tasks")
+                    if picked_week == ALL_WEEKS:
+                        for week_start in week_labels:
+                            week_group = [task for task in scope_tasks if task["week_start"] == week_start]
+                            if not week_group:
+                                continue
+                            st.markdown(f"**{week_labels[week_start]}**  ·  due {week_group[0]['due_at'] or ''}")
+                            for task in week_group:
+                                render_weekly_task(task, weekly_store)
+                    else:
+                        for task in scope_tasks:
+                            render_weekly_task(task, weekly_store)
 
 def close_ticket_intake():
     st.session_state.pop("ticket_intake_open", None)

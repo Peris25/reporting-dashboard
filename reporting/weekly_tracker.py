@@ -247,17 +247,23 @@ def completion_stats(tasks):
     }
 
 
-def completion_by_department(tasks):
-    """Per-department completion rows, sorted by department name."""
+def completion_by(tasks, field, blank="Unrouted"):
+    """Completion rows grouped by any task field (department, subteam, kpi_area)."""
     groups = {}
     for task in tasks:
-        groups.setdefault(task.get("department") or "Unrouted", []).append(task)
+        groups.setdefault(task.get(field) or blank, []).append(task)
     rows = []
-    for department, items in groups.items():
+    for name, items in groups.items():
         stats = completion_stats(items)
-        rows.append({"department": department, "total": stats["total"],
+        rows.append({"name": name, "total": stats["total"],
                      "complete": stats["complete"], "rate": stats["rate"]})
-    return sorted(rows, key=lambda row: row["department"])
+    return sorted(rows, key=lambda row: row["name"])
+
+
+def completion_by_department(tasks):
+    """Per-department completion rows, sorted by department name."""
+    return [{"department": row["name"], **{k: row[k] for k in ("total", "complete", "rate")}}
+            for row in completion_by(tasks, "department")]
 
 
 def completion_by_week(tasks):
